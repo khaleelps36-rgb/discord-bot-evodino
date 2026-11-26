@@ -13,6 +13,7 @@ const {
   ModalBuilder,
   TextInputBuilder,
   TextInputStyle,
+  Partials,
 } = require('discord.js');
 const path = require('path');
 const fs = require('fs');
@@ -60,6 +61,7 @@ function loadConfig() {
       supportDeskChannelId: '1561350984884682806',
       supportGuideChannelId: '1561351453132591106',
       ticketRoleId: '1561826282444947517',
+      leaveChannelId: '1575531783402033214',
     };
   }
 }
@@ -80,6 +82,19 @@ const commands = [
     .addChannelOption((opt) =>
       opt.setName('channel').setDescription('Select the text channel for welcome messages').setRequired(true)
     )
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+
+  new SlashCommandBuilder()
+    .setName('setleave')
+    .setDescription('Set the member leave-log channel (Admins)')
+    .addChannelOption((opt) =>
+      opt.setName('channel').setDescription('Select the text channel for member leave logs').setRequired(true)
+    )
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+
+  new SlashCommandBuilder()
+    .setName('testleave')
+    .setDescription('Send a test member leave card to the configured leave channel (Admins)')
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
 
   new SlashCommandBuilder()
@@ -247,6 +262,99 @@ function createWelcomePayload(member, inviter = null, inviteUses = null) {
     components: [row],
     files,
   };
+}
+
+/**
+ * Formats a member stay duration in milliseconds into a compact human-readable label.
+ */
+function formatStayDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 60000) return '<1m';
+  const totalMins = Math.floor(ms / 60000);
+  const days = Math.floor(totalMins / (60 * 24));
+  const hours = Math.floor((totalMins % (60 * 24)) / 60);
+  const mins = totalMins % 60;
+  if (days > 0) return `${days}d ${hours}h`;
+  if (hours > 0) return `${hours}h ${mins}m`;
+  return `${mins}m`;
+}
+
+/**
+ * Builds the member leave-log embed payload, supporting both cached and partial members.
+ */
+function createLeavePayload(member) {
+  const user = member.user;
+  const tag = user?.tag || user?.username || 'Unknown Member';
+  const displayName = member.displayName || user?.globalName || user?.username || 'Unknown';
+  const avatar = user?.displayAvatarURL?.({ size: 256 }) || null;
+  const joinedTs = member.joinedTimestamp || null;
+  const stayText = joinedTs ? formatStayDuration(Date.now() - joinedTs) : 'Not cached';
+
+  const rawRoles = member.roles?.cache
+    ? [...member.roles.cache.values()]
+        .filter((r) => r.id !== member.guild.id)
+        .sort((a, b) => b.position - a.position)
+        .map((r) => r.toString())
+    : [];
+
+  let rolesField = member.partial && rawRoles.length === 0 ? 'Not cached' : rawRoles.length ? rawRoles.join(', ') : 'None';
+  if (rolesField.length > 950) {
+    const kept = [];
+    let len = 0;
+    for (const r of rawRoles) {
+      if (len + r.length + 2 > 900) break;
+      kept.push(r);
+      len += r.length + 2;
+    }
+    rolesField = `${kept.join(', ')} (+${rawRoles.length - kept.length} more)`;
+  }
+
+  const embed = new EmbedBuilder()
+    .setColor('#FF4757')
+    .setTitle(`🚪 MEMBER LEFT ${member.guild.name.toUpperCase()}`)
+    .setDescription(`**${displayName}** (\`${tag}\` • <@${member.id}>) has left the server.`)
+    .addFields(
+      {
+        name: '👤 User',
+        value: `${tag}\nID: \`${member.id}\``,
+        inline: true,
+      },
+      {
+        name: '📅 Account Created',
+        value: user?.createdTimestamp ? `<t:${Math.floor(user.createdTimestamp / 1000)}:R>` : 'Unknown',
+        inline: true,
+      },
+      {
+        name: '📥 Joined Server',
+        value: joinedTs ? `<t:${Math.floor(joinedTs / 1000)}:R>` : 'Not cached',
+        inline: true,
+      },
+      {
+        name: '⏱️ Time in Server',
+        value: stayText,
+        inline: true,
+      },
+      {
+        name: '👥 Members Remaining',
+        value: `**${member.guild.memberCount}**`,
+        inline: true,
+      },
+      {
+        name: '🎭 Roles',
+        value: rolesField,
+        inline: false,
+      }
+    )
+    .setFooter({
+      text: `User ID: ${member.id} • ${member.guild.name}`,
+      iconURL: member.guild.iconURL({ dynamic: true }) || undefined,
+    })
+    .setTimestamp();
+
+  if (avatar) {
+    embed.setThumbnail(avatar);
+  }
+
+  return { embeds: [embed] };
 }
 
 // Self-Assignable Roles Panel Generator
@@ -492,7 +600,7 @@ function initBot(withMembersIntent = true) {
     intents.push(GatewayIntentBits.GuildMembers);
   }
 
-  const client = new Client({ intents });
+  const client = new Client({ intents, partials: [Partials.GuildMember, Partials.User] });
   const invitesCache = new Map();
   const tempVoiceChannels = new Map(); // channelId => { ownerId, createdAt }
   const leveling = createLevelingSystem(client, { loadConfig });
@@ -517,6 +625,12 @@ function initBot(withMembersIntent = true) {
     console.log(`=======================================`);
 
     client.user.setActivity('welcome to evodino', { type: ActivityType.Custom });
+
+    if (withMembersIntent) {
+      for (const guild of client.guilds.cache.values()) {
+        guild.members.fetch().catch(() => {});
+      }
+    }
 
     // Cache guild invites for tracking
     for (const guild of client.guilds.cache.values()) {
@@ -623,6 +737,42 @@ function initBot(withMembersIntent = true) {
           `👥 Member #${member.guild.memberCount}`
         )
         .catch((e) => console.error('Fallback text message also failed:', e.message));
+    });
+  });
+
+  // Member Leave Event (Automated Leave Log)
+  client.on('guildMemberRemove', async (member) => {
+    const config = loadConfig();
+    const channelId = config.leaveChannelId || '1575531783402033214';
+    if (!channelId) {
+      console.warn('⚠️ No leaveChannelId configured.');
+      return;
+    }
+
+    const leaveChannel =
+      member.guild.channels.cache.get(channelId) ||
+      (await client.channels.fetch(channelId).catch((e) => {
+        console.error('Failed to fetch leave channel:', e.message);
+        return null;
+      }));
+
+    if (!leaveChannel || !leaveChannel.isTextBased()) {
+      console.warn(`⚠️ Leave channel with ID ${channelId} not found.`);
+      return;
+    }
+
+    const tag = member.user?.tag || member.user?.username || member.id;
+    console.log(`🚪 Member left: ${tag} (${member.id}) -> logging in #${leaveChannel.name}`);
+
+    const payload = createLeavePayload(member);
+    leaveChannel.send(payload).catch(async (err) => {
+      console.warn('Leave embed send failed, falling back to text:', err.message);
+      await leaveChannel
+        .send(
+          `🚪 **Member Left:** ${tag} (<@${member.id}> | ID: \`${member.id}\`)\n` +
+          `👥 Members Remaining: **${member.guild.memberCount}**`
+        )
+        .catch((e) => console.error('Leave fallback text also failed:', e.message));
     });
   });
 
@@ -1343,6 +1493,33 @@ function initBot(withMembersIntent = true) {
         saveConfig(config);
         await interaction.reply({
           content: `✅ Welcome channel successfully updated to ${target} (\`${target.id}\`)!`,
+          flags: 64,
+        });
+      }
+
+      else if (commandName === 'setleave') {
+        const target = interaction.options.getChannel('channel');
+        config.leaveChannelId = target.id;
+        saveConfig(config);
+        await interaction.reply({
+          content: `✅ Leave-log channel successfully updated to ${target} (\`${target.id}\`)!`,
+          flags: 64,
+        });
+      }
+
+      else if (commandName === 'testleave') {
+        const channelId = config.leaveChannelId || '1575531783402033214';
+        const targetChannel = await client.channels.fetch(channelId).catch(() => null);
+        if (!targetChannel || !targetChannel.isTextBased()) {
+          return interaction.reply({
+            content: `❌ Leave channel not found with ID \`${channelId}\`. Use \`/setleave\` to configure it.`,
+            flags: 64,
+          });
+        }
+        const payload = createLeavePayload(interaction.member);
+        await targetChannel.send(payload);
+        await interaction.reply({
+          content: `✅ Test leave card successfully sent to ${targetChannel}!`,
           flags: 64,
         });
       }
